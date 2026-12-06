@@ -1,12 +1,15 @@
 package com.daidi.gitai.settings
 
 import com.daidi.gitai.GitAiBundle
+import com.daidi.gitai.state.CliKind
 import com.daidi.gitai.state.GitAiCli
 import com.daidi.gitai.state.GitAiInstaller
 import com.daidi.gitai.state.GitAiStateService
 import com.daidi.gitai.state.GitAiUpdateService
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
+import com.intellij.openapi.fileChooser.FileChooser
+import com.intellij.openapi.fileChooser.FileChooserDescriptor
 import com.intellij.openapi.options.Configurable
 import com.intellij.openapi.options.ConfigurationException
 import com.intellij.openapi.progress.ProgressIndicator
@@ -15,6 +18,7 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import javax.swing.JComponent
 
@@ -37,6 +41,7 @@ class GitAiSettingsConfigurable(private val project: Project) : Configurable, Co
         settings.setChangeListener { updateTestActions() }
         settings.gTestConfigBtn.addActionListener { testConfiguration() }
         settings.pTestConfigBtn.addActionListener { testConfiguration() }
+        settings.cliChooseBtn.addActionListener { chooseExecutable() }
         settings.cliRetryBtn.addActionListener { if (canReload()) reloadFromCli() }
         settings.cliCheckBtn.addActionListener { checkForUpdates() }
         settings.cliUpdateBtn.addActionListener { installCli() }
@@ -142,8 +147,14 @@ class GitAiSettingsConfigurable(private val project: Project) : Configurable, Co
                     indicator.checkCanceled()
                     ApplicationManager.getApplication().invokeLater({
                         if (project.isDisposed || generation != loadGeneration.get()) return@invokeLater
-                        settings.setCliDetails(info.version, info.path)
+                        settings.setCliDetails(info.version, info.path ?: info.rejectedPath ?: info.outdatedPath)
+                        settings.cliConflict = info.rejectedPath != null
+                        if (info.path == null) {
+                            loading = false
+                            settings.setCliHealth(GitAiCli.unavailableMessage(info.rejectedPath, info.outdatedPath), false)
+                        }
                     }, project.disposed)
+                    if (info.path == null) return
                     val schema = GitAiConfigManager.loadSchema(project, indicator)
                     val defaults = GitAiConfigManager.defaultsFrom(schema)
                     val rawGlobal = GitAiConfigManager.load(project, "global", indicator)
@@ -209,6 +220,32 @@ class GitAiSettingsConfigurable(private val project: Project) : Configurable, Co
         })
     }
 
+    private fun chooseExecutable() {
+        if (!canReload()) return
+        // Select one file, with directory selection and archive browsing disabled.
+        val descriptor = FileChooserDescriptor(true, false, false, false, false, false)
+            .withTitle(GitAiBundle.message("settings.cli.choose"))
+        val selected = FileChooser.chooseFile(descriptor, project, null) ?: return
+        val file = File(selected.path)
+        var kind = CliKind.CONFLICT
+        var failure: String? = null
+        ProgressManager.getInstance().run(object : Task.Modal(project, GitAiBundle.message("settings.loading"), false) {
+            override fun run(indicator: ProgressIndicator) {
+                try {
+                    kind = GitAiCli.selectExecutable(project, file)
+                } catch (e: IllegalStateException) {
+                    failure = e.message ?: GitAiBundle.message("settings.cli.unavailable")
+                }
+            }
+        })
+        failure?.let { Messages.showErrorDialog(project, it, displayName); return }
+        when (kind) {
+            CliKind.COMPATIBLE -> reloadFromCli()
+            CliKind.OUTDATED -> Messages.showWarningDialog(project, GitAiBundle.message("settings.cli.incompatible"), displayName)
+            CliKind.CONFLICT -> Messages.showWarningDialog(project, GitAiCli.unavailableMessage(file.absolutePath), displayName)
+        }
+    }
+
     private fun canReload(): Boolean {
         if (!isModified()) return true
         Messages.showWarningDialog(project, GitAiBundle.message("settings.test.unsaved"), GitAiBundle.message("settings.test.unsaved.title"))
@@ -231,7 +268,7 @@ class GitAiSettingsConfigurable(private val project: Project) : Configurable, Co
 
             override fun onSuccess() {
                 if (project.isDisposed || generation != loadGeneration.get()) return
-                settings.setCliDetails(info.version, info.path)
+                settings.setCliDetails(info.version, info.path ?: info.rejectedPath ?: info.outdatedPath)
                 val latest = result.latest
                 settings.setCliUpdateStatus(if (latest != null)
                     GitAiBundle.message(result.key, info.version ?: "—", latest) else GitAiBundle.message(result.key))
@@ -259,14 +296,8 @@ class GitAiSettingsConfigurable(private val project: Project) : Configurable, Co
         loading = true
         settings.setLoading(true)
         settings.setCliHealth(GitAiBundle.message("installer.downloading"), true)
-        GitAiInstaller.installCli(project) finished@{ success ->
-            if (project.isDisposed || generation != loadGeneration.get()) return@finished
-            loading = false
-            if (success) reloadFromCli() else {
-                settings.setLoading(!configLoaded)
-                settings.setCliHealth(GitAiBundle.message("settings.cli.unavailable"), false)
-                updateTestActions()
-            }
+        GitAiInstaller.installCli(project, sideBySide = settings.cliConflict) {
+            if (!project.isDisposed && generation == loadGeneration.get()) reloadFromCli()
         }
     }
 

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** A read-only view returned by `git-ai status --json`. */
 data class GitAiState(
+    @Transient val unavailableReason: String? = null,
     @SerializedName("current_status") val currentStatus: String = "idle",
     @SerializedName("original_msg") val originalMsg: String? = null,
     @SerializedName("last_sha") val lastSha: String? = null,
@@ -38,7 +39,7 @@ data class GitAiState(
     val isPolishing get() = currentStatus == "polishing"
     val isPushing get() = currentStatus == "pushing"
     val isFailed get() = currentStatus == "failed"
-    val isIdle get() = currentStatus == "idle"
+    val isIdle get() = unavailableReason == null && currentStatus == "idle"
     val hasPendingPush get() = pendingPush != null
 }
 
@@ -103,6 +104,7 @@ class GitAiStateService(private val project: Project) : Disposable {
         if (project.isDisposed) return
         val result = GitAiCli.runSilently(project, "status", "--json")
         if (!result.success) {
+            if (result.unavailable) updateState(GitAiState(unavailableReason = result.errorText))
             log.debug("Unable to query Git AI state: ${result.errorText}")
             return
         }

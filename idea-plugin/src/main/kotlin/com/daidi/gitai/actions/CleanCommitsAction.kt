@@ -15,6 +15,10 @@ import com.intellij.openapi.ui.Messages
 class CleanCommitsAction : AnAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabled = e.cliAvailable()
+    }
+
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
         execute(project, force = false)

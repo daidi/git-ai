@@ -117,12 +117,13 @@ The settings page reads the CLI configuration schema and offers provider-discove
 
 ### CLI compatibility and updates
 
-The settings header shows the selected CLI's version, executable path, and compatibility status, with **Retry**, **Check for updates**, and **Update now** actions.
+The settings header shows the CLI version, path, and compatibility status. If automatic discovery finds another tool named `git-ai`, Polisher stays inactive until you choose how to proceed. **Not now** dismisses the notification. You can return to **Settings → Tools → Git AI** later.
 
-- Local settings-protocol checks run in the background at project startup and whenever settings are loaded. They do not require the network or depend on the update-check preference or cooldown.
-- An incompatible CLI produces an actionable, persistent IDE notification. Help text returned by older CLIs is rejected safely instead of becoming a JSON error. Failed settings reads keep the form disabled to prevent overwriting configuration with defaults.
-- Optional release checks run at project startup when enabled. Successful results are cached for 24 hours for the selected CLI; failed checks use a 15-minute retry backoff. Manual checks bypass both delays and show failures in the settings header.
-- Opening settings or checking compatibility never installs anything. Select **Update now** explicitly to download a checksum-verified release; settings reload after a successful update from the settings page.
+- **Install Polisher alongside and enable** downloads a checksum-verified release into `~/.git-ai/bin/async-commit-polisher/`, validates its settings and hook support, and remembers that executable for this IDE. The original tool keeps its installation and its place on PATH.
+- **Choose CLI…** activates an existing compatible Polisher. If the IDE recognizes an older Polisher, **Update now** installs a version with support for pinned hook paths.
+- On activation, the CLI updates existing Polisher hooks in discovered Git roots. A newly initialized repository pins the same absolute executable path. User hooks continue to run through their existing backups. If the pinned binary moves, select its new location in the IDE.
+- Optional release checks run at startup when enabled. Successful checks are cached for 24 hours and failed checks for 15 minutes. Manual checks bypass both delays.
+
 
 ### AI history
 

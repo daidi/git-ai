@@ -28,13 +28,13 @@ if [ -x "$backup" ]; then
 fi
 
 [ "$GIT_AI_INTERNAL" = "true" ] && exit 0
-export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/go/bin:$HOME/.cargo/bin:$HOME/.git-ai/bin"
-if ! command -v git-ai >/dev/null 2>&1; then
+polisher=__POLISHER_EXECUTABLE__
+if [ ! -x "$polisher" ]; then
   echo "git-ai: CLI unavailable; allowing push unchanged" >&2
   exit 0
 fi
 
-git-ai hook pre-push "$@" <"$tmp_file"
+"$polisher" hook pre-push "$@" <"$tmp_file"
 git_ai_status=$?
 if [ "$git_ai_status" -eq 75 ]; then
   exit 1

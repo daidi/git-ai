@@ -14,7 +14,7 @@ var uninstallCmd = &cobra.Command{
 	Use:   "uninstall",
 	Short: "Uninstall git-ai from the current repository",
 	Long:  "Removes git-ai hooks and restores backups if they exist.",
-	RunE:  runUninstall,
+	RunE:  withHookLock(runUninstall),
 }
 
 func init() {

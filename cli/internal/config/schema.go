@@ -30,9 +30,10 @@ type ProviderSchema struct {
 
 // ConfigSchema is the stable JSON document returned by config schema.
 type ConfigSchema struct {
-	Version   int              `json:"version"`
-	Fields    []FieldSchema    `json:"fields"`
-	Providers []ProviderSchema `json:"providers"`
+	BindsHookExecutable bool             `json:"binds_hook_executable"`
+	Version             int              `json:"version"`
+	Fields              []FieldSchema    `json:"fields"`
+	Providers           []ProviderSchema `json:"providers"`
 }
 
 func intPointer(value int) *int { return &value }
@@ -41,7 +42,8 @@ func intPointer(value int) *int { return &value }
 func Schema() ConfigSchema {
 	defaults := Defaults()
 	return ConfigSchema{
-		Version: SchemaVersion,
+		BindsHookExecutable: true,
+		Version:             SchemaVersion,
 		Fields: []FieldSchema{
 			{Key: "api_key", Type: "string", Secret: true, GlobalOnly: true, Description: "API key used by the configured provider"},
 			{Key: "provider", Type: "string", Default: defaults.Provider, Enum: []string{"openai", "ollama", "anthropic", "gemini"}, Description: "AI provider protocol"},

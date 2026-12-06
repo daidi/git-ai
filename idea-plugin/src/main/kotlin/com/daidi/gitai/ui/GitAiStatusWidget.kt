@@ -51,6 +51,7 @@ class GitAiStatusWidget(private val project: Project) : StatusBarWidget,
 
     override fun getSelectedValue(): String {
         return when {
+            currentState.unavailableReason != null -> GitAiBundle.message("status.inactive")
             currentState.isPolishing -> GitAiBundle.message("status.polishing")
             currentState.isPushing -> GitAiBundle.message("status.pushing")
             currentState.isFailed -> GitAiBundle.message("status.failed")
@@ -61,6 +62,7 @@ class GitAiStatusWidget(private val project: Project) : StatusBarWidget,
 
     override fun getIcon(): Icon? {
         return when {
+            currentState.unavailableReason != null -> AllIcons.Actions.Suspend
             currentState.isPolishing -> com.intellij.ui.AnimatedIcon.Default.INSTANCE
             currentState.isPushing -> com.intellij.ui.AnimatedIcon.Default.INSTANCE
             currentState.isFailed -> AllIcons.General.Warning
@@ -72,6 +74,7 @@ class GitAiStatusWidget(private val project: Project) : StatusBarWidget,
     override fun getPopup(): JBPopup? = null
 
     override fun getTooltipText(): String {
+        currentState.unavailableReason?.let { return it }
         return when {
             currentState.isPolishing -> GitAiBundle.message("widget.tooltip.polishing", currentState.lastSha?.take(8) ?: "")
             currentState.isPushing -> GitAiBundle.message("widget.tooltip.pushing", currentState.pendingPush?.remote ?: "origin")

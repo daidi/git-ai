@@ -58,6 +58,11 @@ It works asynchronously via post-commit hooks and supports deferred push.`,
 		// Model discovery (especially --offline) and setup have explicit network
 		// controls; do not perform an unrelated update check after either one.
 		showUpdateNotice = !isHook && !isStatus && cmd.Name() != "setup" && cmd != configModelsCmd
+		if isHook && cmd.Name() == "bind" {
+			// Binding only examines repository-owned dispatchers. In particular
+			// it must not clean or migrate runtime state while switching CLIs.
+			return nil
+		}
 
 		// Config commands may run outside a repository, but when invoked inside one
 		// they still need the repository root for local overrides. Discover it on a

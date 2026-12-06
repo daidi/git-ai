@@ -49,6 +49,7 @@ data class GitAiProviderSchema(
 
 data class GitAiConfigSchema(
     val version: Int = 0,
+    @SerializedName("binds_hook_executable") val bindsHookExecutable: Boolean = false,
     val fields: List<GitAiConfigFieldSchema> = emptyList(),
     val providers: List<GitAiProviderSchema> = emptyList(),
 )

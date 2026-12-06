@@ -1,13 +1,16 @@
 package com.daidi.gitai.state
 
-import com.intellij.openapi.diagnostic.Logger
+import com.daidi.gitai.GitAiBundle
+import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.application.ApplicationInfo
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.concurrency.AppExecutorUtil
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -22,13 +25,15 @@ object GitAiCli {
     private const val MAX_OUTPUT_BYTES = 4 * 1024 * 1024
     private val missingNotificationShown = AtomicBoolean(false)
 
-    @Volatile
-    private var cachedExecutable: String? = null
+    private const val PREFERRED_PATH = "git-ai.preferredExecutable"
+    private const val PENDING_CONFLICT = "git-ai.pendingCliConflict"
+    private val resolver = GitAiExecutableResolver(::identify)
 
     data class Result(
         val success: Boolean,
         val stdout: String,
         val stderr: String,
+        val unavailable: Boolean = false,
     ) {
         val errorText: String get() = stderr.ifBlank { stdout }.ifBlank { "Command failed" }
     }
@@ -44,6 +49,8 @@ object GitAiCli {
         runCommand(project, args, input = input, timeoutSeconds = 45, notifyIfMissing = true)
 
     fun runGitInternal(project: Project, vararg args: String): Result {
+        val resolved = resolveExecutable()
+        if (resolved.executable == null) return unavailable(resolved)
         val basePath = GitAiRepositoryService.getInstance(project).workingDirectory()
             ?: return Result(false, "", "No Git repository selected")
         return execute(
@@ -56,21 +63,29 @@ object GitAiCli {
     }
 
     fun invalidateExecutableCache() {
-        cachedExecutable = null
+        resolver.clear()
         missingNotificationShown.set(false)
     }
 
-    internal data class RuntimeInfo(val path: String?, val version: String?, val modified: Long = 0) {
-        val identity: String get() = listOf(path, version, modified).joinToString("|")
+    internal data class RuntimeInfo(
+        val path: String?,
+        val version: String?,
+        val modified: Long = 0,
+        val rejectedPath: String? = null,
+        val outdatedPath: String? = null,
+    ) {
+        val identity: String get() = listOf(path, version, modified, rejectedPath, outdatedPath).joinToString("|")
     }
 
     /** Background-only diagnostic; does not require a selected Git repository. */
     internal fun runtimeInfo(): RuntimeInfo {
-        val path = getExecutablePath() ?: return RuntimeInfo(null, null)
+        val resolution = resolveExecutable()
+        val rejected = resolution.rejected?.path
+        val path = resolution.executable?.path ?: return RuntimeInfo(null, null, rejectedPath = rejected, outdatedPath = resolution.outdated?.path)
         val result = execute(System.getProperty("user.home"), path, arrayOf("--version"),
             env = mapOf("GIT_AI_CHECK_UPDATE" to "false"), timeoutSeconds = 8)
         return RuntimeInfo(path, if (result.success) GitAiUpdatePolicy.installedVersion(result.stdout) else null,
-            File(path).lastModified())
+            File(path).lastModified(), rejected)
     }
 
     private fun runCommand(
@@ -80,53 +95,86 @@ object GitAiCli {
         timeoutSeconds: Long,
         notifyIfMissing: Boolean,
     ): Result {
-        val basePath = GitAiRepositoryService.getInstance(project).workingDirectory()
-            ?: return Result(false, "", "No Git repository selected")
-        val executable = getExecutablePath()
-        if (executable == null) {
-            if (notifyIfMissing && missingNotificationShown.compareAndSet(false, true)) {
-                GitAiInstaller.notifyMissingCli(project)
+        val repositories = GitAiRepositoryService.getInstance(project)
+        val basePath = repositories.workingDirectory() ?: return Result(false, "", "No Git repository selected")
+        // Keep rebinding and init/uninstall ordered with a concurrent change of selection.
+        val executable = synchronized(this) {
+            val resolved = resolveExecutable()
+            val file = resolved.executable
+            if (file == null) {
+                if (notifyIfMissing && missingNotificationShown.compareAndSet(false, true)) {
+                    GitAiUpdateService.getInstance().notifyUnavailable(project, resolved.rejected?.path, resolved.outdated?.path)
+                }
+                return unavailable(resolved)
             }
-            return Result(false, "", "Git AI CLI is not installed")
+            val roots = repositories.repositories()
+            val toBind = if (args.firstOrNull() == "status") roots else roots.filter { it == basePath }
+            bindHooks(repositories, file, toBind, basePath)?.let { return it.copy(unavailable = true) }
+            if (args.firstOrNull() in listOf("init", "uninstall")) {
+                return execute(basePath, file.path, args, input = input, timeoutSeconds = timeoutSeconds)
+            }
+            file
         }
-        return execute(basePath, executable, args, input = input, timeoutSeconds = timeoutSeconds)
+        return execute(basePath, executable.path, args, input = input, timeoutSeconds = timeoutSeconds)
     }
 
-    private fun getExecutablePath(): String? {
-        cachedExecutable?.let { cached ->
-            if (isExecutable(File(cached))) {
-                return cached
-            }
-            cachedExecutable = null
-        }
+    private fun unavailable(resolution: GitAiExecutableResolver.Resolution) =
+        Result(false, "", unavailableMessage(resolution.rejected?.path, resolution.outdated?.path), unavailable = true)
 
-        val isWindows = System.getProperty("os.name").lowercase().contains("win")
-        val executableName = if (isWindows) "git-ai.exe" else "git-ai"
-        val homeDir = System.getProperty("user.home")
-        val candidates = listOf(
-            File(homeDir, ".git-ai/bin/$executableName"),
-            File("/opt/homebrew/bin/$executableName"),
-            File("/usr/local/bin/$executableName"),
-            File(homeDir, "go/bin/$executableName"),
-            File(homeDir, ".cargo/bin/$executableName"),
-            File("/usr/bin/$executableName"),
-        )
-        candidates.firstOrNull { candidate ->
-            isExecutable(candidate)
-        }?.absolutePath?.let {
-            cachedExecutable = it
-            return it
-        }
-
-        // GUI-launched IDEs often have a reduced PATH, but retain it as a final
-        // fallback for package-manager and user-specific installations.
-        return System.getenv("PATH").orEmpty().split(File.pathSeparator)
-            .filter { it.isNotBlank() }.map { File(it, executableName) }
-            .firstOrNull { isExecutable(it) }?.absolutePath?.also { cachedExecutable = it }
+    internal fun unavailableMessage(rejectedPath: String?, outdatedPath: String? = null): String = when {
+        rejectedPath != null -> GitAiBundle.message("settings.cli.rejected", rejectedPath)
+        outdatedPath != null -> GitAiBundle.message("settings.cli.incompatible")
+        else -> GitAiBundle.message("installer.missing.content")
     }
 
-    private fun isExecutable(file: File): Boolean =
-        file.isFile && (System.getProperty("os.name").lowercase().contains("win") || file.canExecute())
+    internal fun identify(file: File): CliKind = probeCli { args ->
+        execute(System.getProperty("user.home"), file.absolutePath, args,
+            env = mapOf("GIT_AI_CHECK_UPDATE" to "false"), timeoutSeconds = 8)
+    }
+
+    internal fun selectExecutable(project: Project, file: File): CliKind {
+        if (!file.isFile || !Files.isExecutable(file.toPath())) return CliKind.CONFLICT
+        val kind = identify(file)
+        if (kind == CliKind.COMPATIBLE) activateExecutable(project, file)
+        return kind
+    }
+
+    @Synchronized
+    internal fun activateExecutable(project: Project, file: File) {
+        val properties = PropertiesComponent.getInstance()
+        val repositories = GitAiRepositoryService.getInstance(project)
+        repositories.invalidateBindings()
+        val failure = bindHooks(repositories, file, repositories.repositories(), null)
+        failure?.let { throw IllegalStateException(it.errorText) }
+        properties.setValue(PREFERRED_PATH, file.absolutePath)
+        properties.unsetValue(PENDING_CONFLICT)
+        invalidateExecutableCache()
+    }
+
+    private fun bindHooks(service: GitAiRepositoryService, file: File, roots: List<String>, activeRoot: String?) =
+        service.bindHooks(file, roots, activeRoot) { root ->
+            execute(root, file.absolutePath, arrayOf("hook", "bind"), timeoutSeconds = 8)
+        }
+
+    internal fun requireInstallConsent(sideBySide: Boolean) {
+        if (!sideBySide) {
+            PropertiesComponent.getInstance().getValue(PENDING_CONFLICT)?.let { error(unavailableMessage(it)) }
+        }
+    }
+
+    internal fun preferredExecutable(): String? = PropertiesComponent.getInstance().getValue(PREFERRED_PATH)
+
+    @Synchronized
+    private fun resolveExecutable(): GitAiExecutableResolver.Resolution {
+        val properties = PropertiesComponent.getInstance()
+        properties.getValue(PENDING_CONFLICT)?.let { return GitAiExecutableResolver.Resolution(rejected = File(it)) }
+        val preferred = preferredExecutable()
+        val candidates = executableCandidates(preferred, File(System.getProperty("user.home")),
+            System.getenv("PATH").orEmpty(), File.separatorChar == '\\')
+        val resolution = resolver.resolve(candidates)
+        resolution.rejected?.let { properties.setValue(PENDING_CONFLICT, it.absolutePath) }
+        return resolution
+    }
 
     private fun execute(
         workingDir: String,

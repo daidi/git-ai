@@ -18,12 +18,21 @@ class GitAiSettingsComponentTest {
             component.setCliDetails("1.3.1", "/example/git-ai")
             component.setCliHealth("Incompatible CLI", false)
             assertFalse(component.pEnabled.isEnabled)
+            assertTrue(component.cliChooseBtn.isEnabled)
             assertTrue(component.cliRetryBtn.isEnabled)
             assertTrue(component.cliCheckBtn.isEnabled)
             assertTrue(component.cliUpdateBtn.isEnabled)
             assertEquals(java.awt.Component.LEFT_ALIGNMENT, component.cliRetryBtn.parent.alignmentX)
 
+            component.cliConflict = true
+            component.setCliHealth("Name collision", false)
+            assertFalse(component.cliCheckBtn.isEnabled)
+            assertTrue(component.cliUpdateBtn.isEnabled)
+            assertTrue(component.cliChooseBtn.isEnabled)
+            assertEquals(com.daidi.gitai.GitAiBundle.message("settings.cli.installAlongside"), component.cliUpdateBtn.text)
+
             component.setCliHealth("Updating CLI", true)
+            assertFalse(component.cliChooseBtn.isEnabled)
             assertFalse(component.cliRetryBtn.isEnabled)
             assertFalse(component.cliCheckBtn.isEnabled)
             assertFalse(component.cliUpdateBtn.isEnabled)

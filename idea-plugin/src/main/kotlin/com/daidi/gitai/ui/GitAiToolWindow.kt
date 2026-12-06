@@ -61,6 +61,7 @@ class GitAiToolWindowFactory : ToolWindowFactory, DumbAware {
 
 class GitAiToolWindowPanel(private val project: Project) : Disposable {
     val component: JPanel
+    private val operationButtons = mutableListOf<JButton>()
     private val statusLabel = JLabel(GitAiBundle.message("status.idle"))
     private val commitLabel = JLabel("")
     private val originalLabel = JLabel("")
@@ -107,7 +108,7 @@ class GitAiToolWindowPanel(private val project: Project) : Disposable {
         toolsPanel.add(createButton(GitAiBundle.message("action.clean.title"), AllIcons.Actions.GC) {
             com.daidi.gitai.actions.CleanCommitsAction.execute(project)
         })
-        toolsPanel.add(createButton(GitAiBundle.message("action.GitAi.OpenConfig.text"), AllIcons.General.Settings) {
+        toolsPanel.add(createButton(GitAiBundle.message("action.GitAi.OpenConfig.text"), AllIcons.General.Settings, requiresCli = false) {
             com.intellij.openapi.options.ShowSettingsUtil.getInstance().showSettingsDialog(project, "com.daidi.gitai.settings")
         })
         toolsPanel.add(createButton(GitAiBundle.message("action.GitAi.Init.text"), AllIcons.General.GearPlain) {
@@ -138,7 +139,13 @@ class GitAiToolWindowPanel(private val project: Project) : Disposable {
 
     private fun updateUI(state: GitAiState) {
         SwingUtilities.invokeLater {
+            operationButtons.forEach { it.isEnabled = state.unavailableReason == null }
+            statusLabel.toolTipText = state.unavailableReason
             when {
+                state.unavailableReason != null -> {
+                    statusLabel.text = GitAiBundle.message("status.inactive")
+                    statusLabel.icon = AllIcons.Actions.Suspend
+                }
                 state.isPolishing -> {
                     statusLabel.text = GitAiBundle.message("status.polishing")
                     statusLabel.icon = AllIcons.Actions.Lightning
@@ -169,9 +176,10 @@ class GitAiToolWindowPanel(private val project: Project) : Disposable {
         }
     }
 
-    private fun createButton(text: String, icon: Icon, action: () -> Unit): JButton {
+    private fun createButton(text: String, icon: Icon, requiresCli: Boolean = true, action: () -> Unit): JButton {
         return JButton(text, icon).apply {
             addActionListener { action() }
+            if (requiresCli) operationButtons.add(this)
             isFocusPainted = false
         }
     }

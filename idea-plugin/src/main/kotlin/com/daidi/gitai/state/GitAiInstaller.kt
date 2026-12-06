@@ -3,7 +3,6 @@ package com.daidi.gitai.state
 import com.daidi.gitai.GitAiBundle
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
-import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.diagnostic.Logger
@@ -19,11 +18,11 @@ import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.LinkOption
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipFile
@@ -40,22 +39,7 @@ object GitAiInstaller {
         val errorMessage: String? = null,
     )
 
-    fun notifyMissingCli(project: Project) {
-        val notification = NotificationGroupManager.getInstance()
-            .getNotificationGroup("git-ai.notifications")
-            .createNotification(
-                GitAiBundle.message("installer.missing.title"),
-                GitAiBundle.message("installer.missing.content"),
-                NotificationType.WARNING,
-            )
-        notification.addAction(NotificationAction.createSimple(GitAiBundle.message("installer.download")) {
-            notification.expire()
-            installCli(project)
-        })
-        notification.notify(project)
-    }
-
-    fun installCli(project: Project, onFinished: (Boolean) -> Unit = {}) {
+    fun installCli(project: Project, sideBySide: Boolean = false, onFinished: (Boolean) -> Unit = {}) {
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, GitAiBundle.message("installer.downloading"), true) {
             private var result = InstallResult(false)
 
@@ -66,7 +50,7 @@ object GitAiInstaller {
             }
 
             override fun run(indicator: ProgressIndicator) {
-                result = installCliNow(indicator)
+                result = installCliNow(project, indicator, sideBySide)
             }
 
             override fun onSuccess() {
@@ -96,11 +80,15 @@ object GitAiInstaller {
      * Invoked only from explicit install/update actions, never from settings
      * reads or background version checks.
      */
-    internal fun installCliNow(indicator: ProgressIndicator): InstallResult {
+    private fun installCliNow(project: Project, indicator: ProgressIndicator, sideBySide: Boolean): InstallResult {
         if (!installing.compareAndSet(false, true)) return InstallResult(false, GitAiBundle.message("settings.cli.busy"))
         var tempDir: File? = null
         return try {
+            GitAiCli.requireInstallConsent(sideBySide)
             val platform = resolvePlatform()
+            val destination = installDestination(File(System.getProperty("user.home")), platform.executableName,
+                sideBySide, GitAiCli.preferredExecutable())
+            checkInstallDestination(destination)
             val release = fetchLatestRelease(indicator)
             val extension = if (platform.os == "windows") "zip" else "tar.gz"
             val fileName = "git-ai_${platform.os}_${platform.arch}.$extension"
@@ -130,34 +118,12 @@ object GitAiInstaller {
                 require(stagedExecutable.setExecutable(true, true)) { "Unable to make the CLI executable" }
             }
             require(stagedExecutable.isFile && stagedExecutable.length() > 0) { "Downloaded CLI is empty" }
-            validateExecutable(stagedExecutable)
 
-            val binFolder = File(System.getProperty("user.home"), ".git-ai/bin")
-            Files.createDirectories(binFolder.toPath())
-            val destination = File(binFolder, platform.executableName)
-            val staged = Files.createTempFile(binFolder.toPath(), ".git-ai-install-", ".tmp").toFile()
-            try {
-                Files.copy(stagedExecutable.toPath(), staged.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                if (platform.os != "windows") {
-                    require(staged.setExecutable(true, true)) { "Unable to stage the CLI executable" }
-                }
-                validateExecutable(staged)
+            publishExecutable(stagedExecutable, destination, platform.os == "windows", GitAiCli::identify) {
                 indicator.checkCanceled()
-                try {
-                    Files.move(
-                        staged.toPath(),
-                        destination.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                } catch (_: AtomicMoveNotSupportedException) {
-                    Files.move(staged.toPath(), destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                }
-            } finally {
-                staged.delete()
+                GitAiCli.requireInstallConsent(sideBySide)
             }
-            if (platform.os != "windows") destination.setExecutable(true, true)
-            GitAiCli.invalidateExecutableCache()
+            GitAiCli.activateExecutable(project, destination)
             InstallResult(success = true)
         } catch (e: ProcessCanceledException) {
             throw e
@@ -313,14 +279,42 @@ object GitAiInstaller {
         }
     }
 
-    private fun validateExecutable(executable: File) {
-        val process = ProcessBuilder(executable.absolutePath, "--version")
-            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-            .redirectError(ProcessBuilder.Redirect.DISCARD)
-            .start()
-        val exited = process.waitFor(10, TimeUnit.SECONDS)
-        if (!exited) process.destroyForcibly()
-        require(exited && process.exitValue() == 0) { "Downloaded CLI failed its validation check" }
+    internal fun installDestination(home: File, name: String, sideBySide: Boolean, preferred: String?): File {
+        val bin = File(home, ".git-ai/bin")
+        val shared = File(bin, name)
+        // Updates after an explicit custom selection stay out of the shared location as well.
+        return if (sideBySide || (preferred != null && File(preferred) != shared))
+            File(bin, "async-commit-polisher/$name") else shared
+    }
+
+    internal fun publishExecutable(source: File, destination: File, windows: Boolean,
+                                   identify: (File) -> CliKind, checkCanceled: () -> Unit) {
+        val directory = Files.createDirectories(destination.parentFile.toPath())
+        val staged = Files.createTempFile(directory, ".git-ai-install-", if (windows) ".exe" else ".tmp")
+        try {
+            Files.copy(source.toPath(), staged, StandardCopyOption.REPLACE_EXISTING)
+            if (!windows) require(staged.toFile().setExecutable(true, true)) { "Unable to stage the CLI executable" }
+            require(identify(staged.toFile()) == CliKind.COMPATIBLE) { GitAiBundle.message("settings.cli.incompatible") }
+            val replace = checkInstallDestination(destination, identify)
+            checkCanceled()
+            if (replace) {
+                try {
+                    Files.move(staged, destination.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(staged, destination.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+            } else {
+                Files.move(staged, destination.toPath())
+            }
+        } finally {
+            Files.deleteIfExists(staged)
+        }
+    }
+
+    internal fun checkInstallDestination(file: File, identify: (File) -> CliKind = GitAiCli::identify): Boolean {
+        if (Files.notExists(file.toPath(), LinkOption.NOFOLLOW_LINKS)) return false
+        require(file.isFile && identify(file) != CliKind.CONFLICT) { GitAiCli.unavailableMessage(file.absolutePath) }
+        return true
     }
 
     private fun unzip(archive: File, destination: File, targetFile: String) {

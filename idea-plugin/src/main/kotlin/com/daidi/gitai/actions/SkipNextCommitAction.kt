@@ -15,6 +15,11 @@ import com.intellij.openapi.ui.Messages
 class SkipNextCommitAction : ToggleAction() {
     override fun getActionUpdateThread() = com.intellij.openapi.actionSystem.ActionUpdateThread.BGT
 
+    override fun update(e: AnActionEvent) {
+        super.update(e)
+        e.presentation.isEnabled = e.cliAvailable()
+    }
+
     override fun isSelected(e: AnActionEvent): Boolean {
         val project = e.project ?: return false
         val stateService = project.service<GitAiStateService>()

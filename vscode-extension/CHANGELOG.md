@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.3
+
+- The companion CLI now pins new Git hooks to the executable that initialized the repository, including paths containing spaces.
+- The JetBrains plugin can install Polisher alongside another tool named git-ai and migrate existing Polisher hooks to the selected CLI.
+- Release binaries are built with Go 1.26.11 to include the latest standard-library security fixes for this release.
+
 ## 1.4.2
 
 - Aligned VS Code and JetBrains CLI health checks and recovery: selected version/path, retry, manual update check, and explicit installation.

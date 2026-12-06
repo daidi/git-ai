@@ -84,6 +84,7 @@ class GitAiSettingsComponent(private val basePath: String?) {
     val pTestConfigBtn = JButton(GitAiBundle.message("settings.btn.testConfig"))
     val pEnabled = JBCheckBox(GitAiBundle.message("settings.field.projectEnabled"))
 
+    val cliChooseBtn = JButton(GitAiBundle.message("settings.cli.choose"))
     val cliRetryBtn = JButton(GitAiBundle.message("settings.cli.retry"))
     val cliCheckBtn = JButton(GitAiBundle.message("settings.cli.check"))
     val cliUpdateBtn = JButton(GitAiBundle.message("notification.updateNow"))
@@ -96,11 +97,18 @@ class GitAiSettingsComponent(private val basePath: String?) {
         cliDetails.toolTipText = path
     }
 
+    var cliConflict: Boolean = false
+        set(value) {
+            field = value
+            cliUpdateBtn.text = GitAiBundle.message(if (value) "settings.cli.installAlongside" else "notification.updateNow")
+        }
+
     fun setCliHealth(message: String, busy: Boolean) {
         cliHealth.text = message
         cliHealth.toolTipText = message
+        cliChooseBtn.isEnabled = !busy
         cliRetryBtn.isEnabled = !busy
-        cliCheckBtn.isEnabled = !busy
+        cliCheckBtn.isEnabled = !busy && !cliConflict
         cliUpdateBtn.isEnabled = !busy
     }
 
@@ -245,6 +253,8 @@ class GitAiSettingsComponent(private val basePath: String?) {
                 isOpaque = false
                 alignmentX = Component.LEFT_ALIGNMENT
                 layout = BoxLayout(this, BoxLayout.X_AXIS)
+                add(cliChooseBtn)
+                add(Box.createHorizontalStrut(JBUI.scale(8)))
                 add(cliRetryBtn)
                 add(Box.createHorizontalStrut(JBUI.scale(8)))
                 add(cliCheckBtn)

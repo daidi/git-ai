@@ -16,6 +16,7 @@ internal object GitAiSettingsProtocol {
     fun schema(text: String): GitAiConfigSchema? = decode(text) { json ->
         require(json["version"]?.isJsonPrimitive == true && json["version"].asJsonPrimitive.isNumber)
         require(json["version"].asString == VERSION.toString())
+        json["binds_hook_executable"]?.let { require(isBoolean(it)) }
         val fields = json["fields"]?.takeIf { it.isJsonArray }?.asJsonArray ?: return@decode null
         val providers = json["providers"]?.takeIf { it.isJsonArray }?.asJsonArray ?: return@decode null
         require(fields.size() > 0 && providers.size() > 0)

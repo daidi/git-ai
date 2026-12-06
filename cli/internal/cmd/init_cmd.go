@@ -1,12 +1,15 @@
 package cmd
 
 import (
+	"bytes"
 	"embed"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
+	"github.com/gofrs/flock"
 	"github.com/spf13/cobra"
 
 	"github.com/daidi/git-ai/cli/internal/config"
@@ -22,11 +25,32 @@ var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Initialize git-ai in the current repository",
 	Long:  "Sets up composable Git hooks and private runtime state outside the repository.",
-	RunE:  runInit,
+	RunE:  withHookLock(runInit),
 }
 
 func init() {
 	rootCmd.AddCommand(initCmd)
+}
+
+// Linked worktrees share dispatchers. Keep this lock outside their removable
+// runtime directories so an uninstall cannot invalidate a concurrent bind.
+func withHookLock(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
+	return func(cmd *cobra.Command, args []string) error {
+		common, err := git.GetCommonGitDir()
+		if err != nil {
+			return err
+		}
+		path := state.NewManager(common).StateDir() + ".hooks.lock"
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		lock := flock.New(path)
+		if err := lock.Lock(); err != nil {
+			return err
+		}
+		defer func() { _ = lock.Unlock() }()
+		return run(cmd, args)
+	}
 }
 
 func runInit(cmd *cobra.Command, args []string) error {
@@ -114,29 +138,20 @@ func installHook(hookName, hookPath string) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(hookPath), 0o755); err != nil {
 		return false, fmt.Errorf("create hooks dir: %w", err)
 	}
-	content, err := hookTemplates.ReadFile("hooks/" + hookName)
+	content, err := renderHook(hookName)
 	if err != nil {
-		return false, fmt.Errorf("read hook template %s: %w", hookName, err)
+		return false, err
 	}
 
 	backupPath := hookPath + ".git-ai.backup"
-	legacyBackup := hookPath + ".backup"
 	current, readErr := os.ReadFile(hookPath)
 	isOurs := readErr == nil && isManagedHook(current, hookName)
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return false, fmt.Errorf("read %s hook: %w", hookName, readErr)
 	}
 
-	// Migrate the backup name used by <= 1.1.4 without overwriting anything.
 	if isOurs {
-		if _, err := os.Stat(backupPath); os.IsNotExist(err) {
-			if _, legacyErr := os.Stat(legacyBackup); legacyErr == nil {
-				if err := os.Rename(legacyBackup, backupPath); err != nil {
-					return false, fmt.Errorf("migrate %s hook backup: %w", hookName, err)
-				}
-			}
-		}
-		return false, writeHookAtomic(hookPath, content)
+		return false, updateManagedHook(hookPath, content, true)
 	}
 
 	backedUp := false
@@ -160,11 +175,99 @@ func installHook(hookName, hookPath string) (bool, error) {
 	return backedUp, nil
 }
 
+// Keep a selected symlink (for example a package-manager launcher) stable across upgrades.
+func renderHook(name string) ([]byte, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("locate polisher executable: %w", err)
+	}
+	if selected := os.Args[0]; filepath.IsAbs(selected) {
+		selectedInfo, selectedErr := os.Stat(selected)
+		runningInfo, runningErr := os.Stat(executable)
+		if selectedErr == nil && runningErr == nil && os.SameFile(selectedInfo, runningInfo) {
+			executable = selected
+		}
+	}
+	return renderHookForExecutable(name, executable)
+}
+
+func renderHookForExecutable(name, executable string) ([]byte, error) {
+	template, err := hookTemplates.ReadFile("hooks/" + name)
+	if err != nil {
+		return nil, fmt.Errorf("read hook template %s: %w", name, err)
+	}
+	// Git for Windows runs hooks through sh. Quote the entire absolute path
+	// as a shell literal, including embedded quotes, spaces and dollar signs.
+	quoted := "'" + strings.ReplaceAll(filepath.ToSlash(executable), "'", "'\\''") + "'"
+	return bytes.Replace(template, []byte("__POLISHER_EXECUTABLE__"), []byte(quoted), 1), nil
+}
+
+func updateManagedHook(path string, desired []byte, migrateLegacyBackup bool) error {
+	backup := path + ".git-ai.backup"
+	if _, err := os.Lstat(backup); os.IsNotExist(err) && migrateLegacyBackup {
+		legacy := path + ".backup"
+		if _, err := os.Lstat(legacy); err == nil {
+			if err := os.Rename(legacy, backup); err != nil {
+				return fmt.Errorf("migrate hook backup: %w", err)
+			}
+		}
+	}
+	return writeHookAtomic(path, desired)
+}
+
+// Rebind only our existing dispatchers. Unlike init this does not claim user
+// hooks, enable a new repository, reset state or change repository settings.
+func bindManagedHooks() error {
+	for _, name := range []string{"post-commit", "pre-push"} {
+		path, err := git.GetHookPath(name)
+		if err != nil {
+			return err
+		}
+		scoped, err := git.IsRepositoryScopedHookPath(path)
+		if err != nil {
+			return err
+		}
+		if !scoped {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0) {
+			continue
+		}
+		current, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if !isManagedHook(current, name) {
+			continue
+		}
+		desired, err := renderHook(name)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(current, desired) {
+			continue
+		}
+		legacy := !bytes.Contains(current, []byte("# git-ai managed hook:"))
+		if err := updateManagedHook(path, desired, legacy); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func isManagedHook(content []byte, hookName string) bool {
 	normalized := strings.ReplaceAll(string(content), "\r\n", "\n")
-	newMarker := "# git-ai managed hook: " + hookName + "\n"
+	newMarker := "# git-ai managed hook: " + hookName + "\n# Installed by `git-ai init`. Re-run init to update this dispatcher.\n"
 	legacyMarker := "# git-ai " + hookName + " hook\n# Installed by `git-ai init`. Do not edit"
-	return strings.Contains(normalized, newMarker) || strings.Contains(normalized, legacyMarker)
+	body, ok := strings.CutPrefix(normalized, "#!/bin/sh\n")
+	return ok && (strings.HasPrefix(body, newMarker) || strings.HasPrefix(body, legacyMarker))
 }
 
 func writeHookAtomic(path string, content []byte) error {

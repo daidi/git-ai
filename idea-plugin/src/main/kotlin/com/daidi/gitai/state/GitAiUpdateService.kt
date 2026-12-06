@@ -17,7 +17,9 @@ import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.Task
+import com.intellij.openapi.options.ShowSettingsUtil
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.text.StringUtil
 import java.security.MessageDigest
 import java.lang.ref.WeakReference
 import java.util.concurrent.locks.ReentrantLock
@@ -79,11 +81,12 @@ internal class GitAiUpdateService : Disposable {
         if (project.isDisposed || disposed) return
         ProgressManager.getInstance().run(object : Task.Backgroundable(project, GitAiBundle.message("settings.cli.check"), true) {
             override fun run(indicator: ProgressIndicator) {
+                if (manual) GitAiCli.invalidateExecutableCache()
                 val info = GitAiCli.runtimeInfo()
                 indicator.checkCanceled()
                 if (project.isDisposed || disposed) return
                 if (info.path == null) {
-                    notify(project, "health:${info.identity}", GitAiBundle.message("installer.missing.content"), true)
+                    notifyUnavailable(project, info.rejectedPath, info.outdatedPath)
                     return
                 }
                 // Always check the local protocol before considering an optional
@@ -121,6 +124,11 @@ internal class GitAiUpdateService : Disposable {
         })
     }
 
+    fun notifyUnavailable(project: Project, rejectedPath: String?, outdatedPath: String?) {
+        notify(project, "health:missing:$rejectedPath:$outdatedPath", StringUtil.escapeXmlEntities(GitAiCli.unavailableMessage(rejectedPath, outdatedPath)),
+            incompatible = true, chooseExecutable = rejectedPath != null)
+    }
+
     fun clearCompatibilityNotifications() = clearNotifications(onlyCompatibility = true)
 
     fun clearNotifications(onlyCompatibility: Boolean = false) {
@@ -135,7 +143,7 @@ internal class GitAiUpdateService : Disposable {
         }
     }
 
-    private fun notify(project: Project, identity: String, message: String, incompatible: Boolean) {
+    private fun notify(project: Project, identity: String, message: String, incompatible: Boolean, chooseExecutable: Boolean = false) {
         ApplicationManager.getApplication().invokeLater({
             if (disposed || project.isDisposed) return@invokeLater
             notifications.entries.removeIf { it.value.get()?.isExpired != false }
@@ -146,18 +154,28 @@ internal class GitAiUpdateService : Disposable {
                     if (incompatible) NotificationType.WARNING else NotificationType.INFORMATION)
             notifications[identity] = WeakReference(notification)
             val projectRef = WeakReference(project)
-            notification.addAction(NotificationAction.createSimple(GitAiBundle.message("notification.updateNow")) {
+            val installLabel = if (chooseExecutable) "settings.cli.installAlongside" else "notification.updateNow"
+            notification.addAction(NotificationAction.createSimple(GitAiBundle.message(installLabel)) {
                 val activeProject = projectRef.get()?.takeUnless { it.isDisposed } ?: return@createSimple
-                GitAiInstaller.installCli(activeProject) { success ->
-                    if (success) {
-                        checkOnStartup(activeProject)
-                    }
+                GitAiInstaller.installCli(activeProject, sideBySide = chooseExecutable) { success ->
+                    if (success) checkOnStartup(activeProject)
                 }
             })
-            notification.addAction(NotificationAction.createSimple(GitAiBundle.message("settings.cli.retry")) {
-                notifications.remove(identity)?.get()?.expire()
-                projectRef.get()?.let { checkOnStartup(it, manual = true) }
-            })
+            if (chooseExecutable) {
+                notification.addAction(NotificationAction.createSimple(GitAiBundle.message("action.GitAi.OpenConfig.text")) {
+                    projectRef.get()?.takeUnless { it.isDisposed }?.let {
+                        ShowSettingsUtil.getInstance().showSettingsDialog(it, "com.daidi.gitai.settings")
+                    }
+                })
+                notification.addAction(NotificationAction.createSimple(GitAiBundle.message("startup.prompt.no")) {
+                    notification.expire()
+                })
+            } else {
+                notification.addAction(NotificationAction.createSimple(GitAiBundle.message("settings.cli.retry")) {
+                    notifications.remove(identity)?.get()?.expire()
+                    projectRef.get()?.let { checkOnStartup(it, manual = true) }
+                })
+            }
             notification.notify(project)
         }, project.disposed)
     }

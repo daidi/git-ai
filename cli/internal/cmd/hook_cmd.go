@@ -55,5 +55,9 @@ func init() {
 	hookPostCommitCmd.Flags().StringVar(&hookOperationID, "operation-id", "", "Recorded operation id (internal)")
 	hookCmd.AddCommand(hookPostCommitCmd)
 	hookCmd.AddCommand(hookPrePushCmd)
+	hookCmd.AddCommand(&cobra.Command{
+		Use: "bind", Short: "Point installed Polisher hooks at this executable", Args: cobra.NoArgs,
+		RunE: withHookLock(func(_ *cobra.Command, _ []string) error { return bindManagedHooks() }),
+	})
 	rootCmd.AddCommand(hookCmd)
 }

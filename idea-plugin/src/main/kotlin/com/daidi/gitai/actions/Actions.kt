@@ -15,6 +15,8 @@ import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 
+internal fun AnActionEvent.cliAvailable() = project?.service<GitAiStateService>()?.state?.let { it.unavailableReason == null } == true
+
 class RetryAction : AnAction() {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
     override fun actionPerformed(e: AnActionEvent) {
@@ -115,7 +117,7 @@ class ForcePushAction : AnAction() {
     }
 
     override fun update(e: AnActionEvent) {
-        e.presentation.isEnabled = e.project?.service<GitAiStateService>()?.state?.isPushing != true
+        e.presentation.isEnabled = e.cliAvailable() && e.project?.service<GitAiStateService>()?.state?.isPushing != true
     }
 
     companion object {
@@ -139,6 +141,10 @@ class ForcePushAction : AnAction() {
 }
 
 class InitAction : AnAction() {
+    override fun update(e: AnActionEvent) {
+        e.presentation.isEnabled = e.cliAvailable()
+    }
+
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
